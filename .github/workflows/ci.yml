@@ -27,3 +27,26 @@ jobs:
         run: mvn -B -f backend/pom.xml test package
       - name: Docker build
         run: docker build -f backend/Dockerfile -t confidencewallet-core .
+      - name: Start the packaged API with a disposable PostgreSQL instance
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f wallet-smoke-api wallet-smoke-db >/dev/null 2>&1 || true' EXIT
+          docker run -d --name wallet-smoke-db -e POSTGRES_PASSWORD=local-smoke postgres:16-alpine
+          for attempt in {1..30}; do
+            if docker exec wallet-smoke-db pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            sleep 1
+          done
+          docker run -d --name wallet-smoke-api --network container:wallet-smoke-db \
+            -e DATABASE_URL=jdbc:postgresql://127.0.0.1:5432/postgres \
+            -e DATABASE_USER=postgres -e DATABASE_PASSWORD=local-smoke \
+            -e AUDIT_HMAC_KEY_HEX="$(openssl rand -hex 32)" \
+            -e SUPABASE_URL=https://example.invalid -e ALLOWED_ORIGIN=https://example.invalid \
+            confidencewallet-core
+          for attempt in {1..30}; do
+            if docker exec wallet-smoke-db wget -qO- http://127.0.0.1:8080/health | jq -e '.status == "ok"'; then exit 0; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' wallet-smoke-api)" != true ]; then break; fi
+            sleep 1
+          done
+          docker logs wallet-smoke-api
+          exit 1
